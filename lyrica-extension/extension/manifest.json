@@ -1,0 +1,31 @@
+{
+  "manifest_version": 2,
+  "name": "Lyrica Playback Bridge",
+  "version": "0.1.0",
+  "description": "Streams YouTube and YouTube Music playback position to the local Lyrica backend.",
+  "permissions": [
+    "http://127.0.0.1:8765/*",
+    "https://www.youtube.com/*",
+    "https://music.youtube.com/*"
+  ],
+  "background": {
+    "scripts": ["background.js"],
+    "persistent": true
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://www.youtube.com/*",
+        "https://music.youtube.com/*"
+      ],
+      "js": ["content.js"],
+      "run_at": "document_idle",
+      "all_frames": false
+    }
+  ],
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "lyrica-playback-bridge@local"
+    }
+  }
+}

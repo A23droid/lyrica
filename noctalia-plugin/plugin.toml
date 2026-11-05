@@ -1,0 +1,28 @@
+id = "lyrica-dev/lyrica"
+name = "Lyrica"
+version = "0.1.0"
+plugin_api = 14
+author = "lyrica-dev"
+license = "MIT"
+tags = ["bar", "panel", "service", "music", "lyrics"]
+icon = "music"
+description = "Synchronized lyrics powered by the Lyrica Python engine."
+
+# Background service: communicates with the Python backend.
+[[service]]
+id = "service"
+entry = "service.luau"
+
+# Karaoke popup.
+[[panel]]
+id = "karaoke"
+entry = "panel.luau"
+width = 520
+height = 420
+placement = "attached"
+open_near_click = true
+
+# Noctalia bar widget.
+[[widget]]
+id = "widget"
+entry = "widget.luau"
