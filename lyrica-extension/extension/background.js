@@ -1,9 +1,92 @@
-
-/* Lyrica Playback Bridge background relay. */
+/* Lyrica Playback Bridge background relay with multi-tab arbitration. */
 
 const ENDPOINT = "http://127.0.0.1:8765/playback";
+const STALE_TAB_MS = 10_000;
 
-let playingTabId = null;
+const tabStates = new Map();
+let ownerTabId = null;
+
+function isPlaying(state) {
+  return Boolean(
+    state &&
+    !state.paused &&
+    !state.ended &&
+    state.readyState > 0
+  );
+}
+
+function isAudiblePlaying(state) {
+  return isPlaying(state) && !state.muted && !state.adPlaying;
+}
+
+function isMusicOrigin(state) {
+  return state && state.hostname === "music.youtube.com";
+}
+
+function scoreTab(tabId, entry) {
+  const { payload, tabActive, tabAudible, updatedAt } = entry;
+  let score = 0;
+
+  if (isAudiblePlaying(payload)) score += 10_000;
+  else if (isPlaying(payload)) score += 5_000;
+  else if (payload && payload.mediaTitle && !payload.ended) score += 1_000;
+
+  if (tabAudible === true) score += 2_000;
+  if (isMusicOrigin(payload)) score += 500;
+  if (tabId === ownerTabId) score += 300;
+  if (tabActive) score += 100;
+  if (payload && payload.adPlaying) score -= 4_000;
+
+  // Tie-break gently toward fresher updates.
+  score += Math.max(0, 10 - Math.floor((Date.now() - updatedAt) / 1000));
+  return score;
+}
+
+function pruneStaleTabs(now) {
+  for (const [tabId, entry] of tabStates.entries()) {
+    if (now - entry.updatedAt > STALE_TAB_MS) {
+      tabStates.delete(tabId);
+      if (ownerTabId === tabId) {
+        ownerTabId = null;
+      }
+    }
+  }
+}
+
+function selectOwnerTab() {
+  const now = Date.now();
+  pruneStaleTabs(now);
+
+  let bestTabId = null;
+  let bestScore = -Infinity;
+
+  for (const [tabId, entry] of tabStates.entries()) {
+    const score = scoreTab(tabId, entry);
+    if (score > bestScore) {
+      bestScore = score;
+      bestTabId = tabId;
+    }
+  }
+
+  ownerTabId = bestTabId;
+  return ownerTabId;
+}
+
+function postPlayback(payload) {
+  return fetch(ENDPOINT, {
+    method: "POST",
+    headers: {
+      "Content-Type": "text/plain;charset=UTF-8"
+    },
+    body: JSON.stringify(payload),
+    cache: "no-store"
+  })
+    .then(() => ({ ok: true }))
+    .catch(error => ({
+      ok: false,
+      error: String(error)
+    }));
+}
 
 browser.runtime.onMessage.addListener((message, sender) => {
   if (!message || message.type !== "LYRICA_PLAYBACK") {
@@ -19,7 +102,7 @@ browser.runtime.onMessage.addListener((message, sender) => {
 
   const senderUrl = sender.url || "";
 
-  // Reject inconsistent snapshots during YouTube Music navigation.
+  // Reject inconsistent snapshots during YouTube Music watch-page navigation.
   try {
     const senderVideoId = new URL(senderUrl).searchParams.get("v");
     const payloadVideoId = payload.videoId || null;
@@ -41,67 +124,63 @@ browser.runtime.onMessage.addListener((message, sender) => {
     });
   }
 
-  // Paused or ended tabs must never replace an actively playing song.
-  if (payload.paused || payload.ended) {
-    if (playingTabId !== tabId) {
-      return Promise.resolve({
-        ok: true,
-        ignored: "paused_non_owner"
-      });
-    }
+  tabStates.set(tabId, {
+    payload,
+    tabActive: Boolean(sender.tab && sender.tab.active === true),
+    tabAudible: sender.tab ? sender.tab.audible : undefined,
+    senderUrl,
+    updatedAt: Date.now()
+  });
 
-    playingTabId = null;
-
-    return fetch(ENDPOINT, {
-      method: "POST",
-      headers: {
-        "Content-Type": "text/plain;charset=UTF-8"
-      },
-      body: JSON.stringify({
-        ...payload,
-        tabId,
-        tabUrl: senderUrl,
-        paused: true,
-        ended: Boolean(payload.ended),
-        receivedAt: Date.now()
-      }),
-      cache: "no-store"
-    })
-      .then(() => ({ ok: true }))
-      .catch(error => ({
-        ok: false,
-        error: String(error)
-      }));
+  const selectedTabId = selectOwnerTab();
+  if (selectedTabId !== tabId) {
+    return Promise.resolve({
+      ok: true,
+      ignored: "non_owner_tab"
+    });
   }
-
-  // Allow background YouTube Music playback.
-  playingTabId = tabId;
 
   const forwardedPayload = {
     ...payload,
     tabId,
-    tabActive: sender.tab.active === true,
+    tabActive: Boolean(sender.tab && sender.tab.active === true),
     tabUrl: senderUrl,
     receivedAt: Date.now()
   };
 
-  return fetch(ENDPOINT, {
-    method: "POST",
-    headers: {
-      "Content-Type": "text/plain;charset=UTF-8"
-    },
-    body: JSON.stringify(forwardedPayload),
-    cache: "no-store"
-  })
-    .then(() => ({ ok: true }))
-    .catch(error => ({
-      ok: false,
-      error: String(error)
-    }));
+  return postPlayback(forwardedPayload);
 });
 
 browser.tabs.onRemoved.addListener(tabId => {
-  if (playingTabId === tabId) {
-    playingTabId = null;
+  const wasOwner = ownerTabId === tabId;
+  tabStates.delete(tabId);
+
+  if (!wasOwner) {
+    return;
   }
+
+  ownerTabId = null;
+  const nextOwner = selectOwnerTab();
+  if (nextOwner !== null) {
+    const entry = tabStates.get(nextOwner);
+    if (entry) {
+      postPlayback({
+        ...entry.payload,
+        tabId: nextOwner,
+        tabActive: entry.tabActive,
+        tabUrl: entry.senderUrl,
+        receivedAt: Date.now()
+      });
+      return;
+    }
+  }
+
+  postPlayback({
+    currentTime: 0,
+    paused: true,
+    ended: true,
+    tabClosed: true,
+    pageUrl: "",
+    receivedAt: Date.now()
+  });
 });

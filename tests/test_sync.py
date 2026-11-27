@@ -4,6 +4,7 @@ from core.sync import (
     parse_synced_lyrics,
     get_current_lyric,
     get_lyric_context,
+    is_instrumental_line,
 )
 from core.lyrics import normalize, similarity
 
@@ -38,6 +39,21 @@ class SyncTests(unittest.TestCase):
         lines = parse_synced_lyrics("[00:01.00][00:02.00] Repeat")
         self.assertEqual(len(lines), 2)
         self.assertEqual(get_current_lyric(lines, 2), "Repeat")
+
+    def test_offset_and_enhanced_lrc_stripping(self):
+        lines = parse_synced_lyrics(
+            "[offset:500]\n"
+            "[00:05.00] <00:05.00> Hello <00:05.50> world\n"
+            "[00:10,25] ♪\n"
+        )
+        self.assertEqual(len(lines), 2)
+        self.assertAlmostEqual(lines[0]["time"], 4.5, places=3)
+        self.assertEqual(lines[0]["text"], "Hello world")
+        self.assertAlmostEqual(lines[1]["time"], 9.75, places=3)
+        self.assertTrue(is_instrumental_line(lines[1]["text"]))
+        self.assertTrue(is_instrumental_line(""))
+        self.assertTrue(is_instrumental_line("[Instrumental]"))
+        self.assertFalse(is_instrumental_line("Hello world"))
 
 
 class NormalizationTests(unittest.TestCase):
