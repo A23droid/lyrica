@@ -2,16 +2,45 @@
 (() => {
   "use strict";
 
-  const SEND_INTERVAL_MS = 100;
+  if (typeof window.__lyricaBridgeCleanup === "function") {
+    try {
+      window.__lyricaBridgeCleanup();
+    } catch {}
+  }
+
+  const PLAYING_POLL_MS = 150;
+  const PAUSED_POLL_MS = 1000;
+  const SEND_MIN_INTERVAL_MS = 100;
   const PLAYING_HEARTBEAT_MS = 400;
   const PAUSED_HEARTBEAT_MS = 2000;
   const MUTATION_DEBOUNCE_MS = 80;
+  const MID_NAV_MAX_WAIT_MS = 1500;
 
   let video = null;
+  const attachedVideos = new WeakSet();
   let lastSentAt = 0;
   let lastSignature = "";
   let observer = null;
   let mutationTimer = null;
+  let pollTimer = null;
+  let destroyed = false;
+  let midNavKey = "";
+  let midNavSince = 0;
+  const navTimers = new Set();
+
+  function isExtensionContextValid() {
+    try {
+      return Boolean(
+        typeof browser !== "undefined" &&
+        browser &&
+        browser.runtime &&
+        browser.runtime.id &&
+        typeof browser.runtime.sendMessage === "function"
+      );
+    } catch {
+      return false;
+    }
+  }
 
   function firstText(selectors) {
     for (const selector of selectors) {
@@ -56,9 +85,20 @@
       canonical ? canonical.getAttribute("href") : ""
     );
 
-    const isMidNavigation = Boolean(
-      urlVideoId && linkVideoId && urlVideoId !== linkVideoId
-    );
+    let isMidNavigation = false;
+    if (urlVideoId && linkVideoId && urlVideoId !== linkVideoId) {
+      const key = `${urlVideoId}|${linkVideoId}`;
+      const now = Date.now();
+      if (midNavKey !== key) {
+        midNavKey = key;
+        midNavSince = now;
+      }
+      // Never wedge indefinitely if a hidden/stale ytp-title-link disagrees with URL.
+      isMidNavigation = now - midNavSince < MID_NAV_MAX_WAIT_MS;
+    } else {
+      midNavKey = "";
+      midNavSince = 0;
+    }
 
     return {
       videoId: urlVideoId || linkVideoId || flexyVideoId || canonicalVideoId || null,
@@ -92,7 +132,7 @@
         const href = element.getAttribute("href") || "";
         return /^\/?(?:channel\/|browse\/UC|@)/.test(href);
       })
-      .map((element) => element.textContent.trim())
+      .map((element) => (element.textContent || "").trim())
       .filter(Boolean);
 
     if (artistLinks.length > 0) {
@@ -152,7 +192,14 @@
   }
 
   function findVideo() {
+    if (video && !video.isConnected) {
+      video = null;
+      lastSignature = "";
+    }
+
     const candidate =
+      document.querySelector("#movie_player video.html5-main-video") ||
+      document.querySelector("ytmusic-player video.html5-main-video") ||
       document.querySelector("video.html5-main-video") ||
       document.querySelector("video");
 
@@ -226,8 +273,14 @@
   }
 
   function sendState(force = false) {
+    if (destroyed) return;
+    if (!isExtensionContextValid()) {
+      cleanup();
+      return;
+    }
+
     const now = Date.now();
-    if (!force && now - lastSentAt < SEND_INTERVAL_MS) return;
+    if (!force && now - lastSentAt < SEND_MIN_INTERVAL_MS) return;
 
     const state = readState();
     if (!state) return;
@@ -266,17 +319,42 @@
       return;
     }
 
+    const prevSignature = lastSignature;
     lastSignature = signature;
     lastSentAt = now;
 
-    browser.runtime.sendMessage({
-      type: "LYRICA_PLAYBACK",
-      payload: state
-    }).catch(() => {});
+    try {
+      Promise.resolve(
+        browser.runtime.sendMessage({
+          type: "LYRICA_PLAYBACK",
+          payload: state
+        })
+      ).then((response) => {
+        if (!response || response.ok !== true || response.ignored) {
+          if (lastSignature === signature) {
+            lastSignature = prevSignature === signature ? "" : prevSignature;
+          }
+        }
+      }).catch(() => {
+        if (!isExtensionContextValid()) {
+          cleanup();
+          return;
+        }
+        if (lastSignature === signature) {
+          lastSignature = "";
+        }
+      });
+    } catch {
+      if (!isExtensionContextValid()) {
+        cleanup();
+      } else {
+        lastSignature = "";
+      }
+    }
   }
 
   function scheduleMutationCheck() {
-    if (mutationTimer !== null) return;
+    if (destroyed || mutationTimer !== null) return;
     mutationTimer = window.setTimeout(() => {
       mutationTimer = null;
       findVideo();
@@ -285,6 +363,9 @@
   }
 
   function attachVideoEvents(element) {
+    if (!element || attachedVideos.has(element)) return;
+    attachedVideos.add(element);
+
     [
       "loadedmetadata", "loadeddata", "play", "playing", "pause",
       "seeking", "seeked", "ratechange", "durationchange",
@@ -305,12 +386,78 @@
   }
 
   function handleNavigation() {
+    if (destroyed) return;
     lastSignature = "";
+    midNavKey = "";
+    midNavSince = 0;
     findVideo();
     sendState(true);
-    window.setTimeout(() => sendState(true), 250);
-    window.setTimeout(() => sendState(true), 800);
+    for (const delay of [250, 800]) {
+      const id = window.setTimeout(() => {
+        navTimers.delete(id);
+        sendState(true);
+      }, delay);
+      navTimers.add(id);
+    }
   }
+
+  function scheduleNextPoll() {
+    if (destroyed) return;
+    const isPlaying = Boolean(video && video.isConnected && !video.paused && !video.ended);
+    const delay = isPlaying ? PLAYING_POLL_MS : PAUSED_POLL_MS;
+    pollTimer = window.setTimeout(() => {
+      pollTimer = null;
+      if (destroyed) return;
+      findVideo();
+      sendState(false);
+      scheduleNextPoll();
+    }, delay);
+  }
+
+  function handleRuntimeMessage(message) {
+    if (destroyed || !message) return undefined;
+    if (message.type === "LYRICA_REQUEST_STATE") {
+      findVideo();
+      const state = readState();
+      return Promise.resolve({ ok: true, state });
+    }
+    return undefined;
+  }
+
+  function cleanup() {
+    if (destroyed) return;
+    destroyed = true;
+    if (observer) {
+      observer.disconnect();
+      observer = null;
+    }
+    if (mutationTimer !== null) {
+      window.clearTimeout(mutationTimer);
+      mutationTimer = null;
+    }
+    if (pollTimer !== null) {
+      window.clearTimeout(pollTimer);
+      pollTimer = null;
+    }
+    for (const id of navTimers) {
+      window.clearTimeout(id);
+    }
+    navTimers.clear();
+    window.removeEventListener("yt-navigate-finish", handleNavigation);
+    window.removeEventListener("popstate", handleNavigation);
+    window.removeEventListener("hashchange", handleNavigation);
+    window.removeEventListener("beforeunload", cleanup);
+    try {
+      if (browser && browser.runtime && browser.runtime.onMessage) {
+        browser.runtime.onMessage.removeListener(handleRuntimeMessage);
+      }
+    } catch {}
+    if (window.__lyricaBridgeCleanup === cleanup) {
+      delete window.__lyricaBridgeCleanup;
+    }
+  }
+
+  window.__lyricaBridgeCleanup = cleanup;
 
   observer = new MutationObserver(scheduleMutationCheck);
   observer.observe(document.documentElement, {
@@ -321,17 +468,13 @@
   window.addEventListener("yt-navigate-finish", handleNavigation, { passive: true });
   window.addEventListener("popstate", handleNavigation, { passive: true });
   window.addEventListener("hashchange", handleNavigation, { passive: true });
+  window.addEventListener("beforeunload", cleanup);
+
+  if (isExtensionContextValid() && browser.runtime.onMessage) {
+    browser.runtime.onMessage.addListener(handleRuntimeMessage);
+  }
 
   findVideo();
   sendState(true);
-  const pollTimer = window.setInterval(() => {
-    findVideo();
-    sendState(false);
-  }, SEND_INTERVAL_MS);
-
-  window.addEventListener("beforeunload", () => {
-    if (observer) observer.disconnect();
-    if (mutationTimer !== null) window.clearTimeout(mutationTimer);
-    window.clearInterval(pollTimer);
-  });
+  scheduleNextPoll();
 })();

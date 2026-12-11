@@ -81,3 +81,23 @@
     - Verified `GET http://127.0.0.1:18765/state` received live extension `lyrica-webextension` snapshots (`videoId: "dQw4w9WgXcQ"`), `core.main` matched LRCLIB synced lyrics and published `status: "success"`, `lyric_status: "singing"` to `GET http://127.0.0.1:18765/lyrics-state`, `GET /health` returned `{"ok": true, "service": "lyrica", "host": "127.0.0.1", "port": 18765}`, and `POST /control` returned `200 {"ok": true, "error": null}` via D-Bus MPRIS.
 - **Remaining tasks:**
   - Investigate and fix `BUG-001`, `BUG-002`, and `BUG-003` in priority order (`docs/KNOWN_ISSUES.md`).
+
+---
+
+## 2026-12-11 — Fix BUG-001, BUG-002, and BUG-003
+
+- **Branch:** `feat/permanent-installation` (committed configurable backend implementation in `622a19d`, preserving `lyrica.db` and leaving `fix/reliability-improvements` untouched)
+- **Objective:** Resolve `BUG-001` (extension stops updating / requires manual reload), `BUG-002` (Bhairava Anthem lyrics not transliterated to Latin script), and `BUG-003` (Echoes lyrics out of sync), with regression tests and live verification.
+- **Changes implemented:**
+  - `BUG-001` (`lyrica-extension/extension/content.js`, `lyrica-extension/extension/background.js`): Added idempotent re-injection cleanup, extension context invalidation cleanup, `video.isConnected` detachment recovery, bounded `1500ms` mid-navigation guard, adaptive polling (`150ms` playing / `1000ms` paused), `LYRICA_REQUEST_STATE` pull support, `sendMessage` failure retry, startup/tab-event YouTube tab sync (`pingOrInjectTab`), conditional keepalive (`2500ms` while tracked tabs exist, stopped when idle), `2000ms` `AbortController` post timeout, and `payload.pageUrl`-based navigation check.
+  - `BUG-002` (`core/transliterate.py`, `core/main.py`): Added pure-Python phonetic transliteration for Tamil, Gurmukhi/Punjabi, Telugu, Kannada, Bengali, Gujarati, and Oriya alongside Malayalam and Devanagari; updated `detect_script()` and `core/main.py` to romanize all `script != "latin"` lyrics.
+  - `BUG-003` (`core/lyrics.py`, `core/main.py`): Tightened `_duration_is_plausible()` (`max(30s, min(90s, 15%))`), added duration-bucketed cache keys + `CACHE_SCHEMA_VERSION = 2`, normalized `rank_candidate()` weights with `raw_title_fidelity`, album matching (`mediaAlbum` / MPRIS `album`), synced-span overrun penalty, and majority timestamp-span consensus (`_consensus_candidate_ids`).
+  - Regression tests added: `tests/test_extension_reliability.py`, plus new cases in `tests/test_transliterate.py` and `tests/test_lyrics_and_cache.py`.
+- **Commands executed & verification results:**
+  - `.venv/bin/python -m unittest discover -s tests -v` → `Ran 31 tests — OK`.
+  - Live port `18765` verification (`receiver.py` + `core.main` + live LRCLIB + headless Firefox WebDriver BiDi):
+    - `BUG-001`: Extension auto-injected into an already-open YouTube tab (`dQw4w9WgXcQ`), auto-recovered `GET /state` after restarting `receiver.py`, and tracked navigation (`y1-w1kUGuz8`).
+    - `BUG-002`: *Bhairava Anthem* (`Diljit Dosanjh`, `178s`) emitted `script: "mixed"`, `current_lyric: "ਮੇਰੀ ਮਿਜਾਜਣ ਅੱਖੀਆਂ"`, `romanized_current_lyric: "meri mijaajan akkhiyaan"`.
+    - `BUG-003`: *Echoes* (`Pink Floyd`, `Meddle`, `1412s`) emitted `"Overhead the albatross"` at `180.0s`, `instrumental` at `600.0s`, and `"Callin' you across the sky"` at `1193.0s`.
+- **Remaining tasks:**
+  - Permanent/signed browser extension packaging and Noctalia community-plugin preparation when scheduled.

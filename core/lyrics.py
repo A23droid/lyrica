@@ -14,6 +14,7 @@ from difflib import SequenceMatcher
 
 from .cache import get_cached, save_cached
 from .metadata import build_search_candidates, is_noise_artist, parse_track_metadata
+from .sync import parse_synced_lyrics
 
 
 API_URL = "https://lrclib.net/api/search"
@@ -22,6 +23,7 @@ USER_AGENT = "Lyrica/0.2.0 (Noctalia Lyrics Plugin)"
 TRANSIENT_ERRORS = (429, 500, 502, 503, 504)
 MAX_RETRIES = 3
 MAX_SEARCH_QUERIES = 4
+CACHE_SCHEMA_VERSION = 2
 PLAIN_RETRY_TTL_SECONDS = 24 * 3600
 INSTRUMENTAL_TTL_SECONDS = 7 * 24 * 3600
 NOT_FOUND_TTL_SECONDS = 30 * 60
@@ -60,12 +62,19 @@ def similarity(a: object, b: object) -> float:
     return SequenceMatcher(None, na, nb).ratio()
 
 
-def make_cache_key(title: object, artists: list[str] | None) -> str:
-    """Generate a stable cache key."""
+def make_cache_key(
+    title: object,
+    artists: list[str] | None,
+    duration_seconds: float | None = None,
+) -> str:
+    """Generate a stable cache key, bucketed by duration when available."""
     normalized_title = normalize(title)
     normalized_artists = normalize("|".join(artists or []))
 
     raw_key = f"{normalized_title}|{normalized_artists}"
+    if duration_seconds and duration_seconds > 0:
+        bucket = int(round(float(duration_seconds) / 60.0))
+        raw_key = f"{raw_key}|dur:{bucket}"
 
     return hashlib.sha256(
         raw_key.encode("utf-8")
@@ -184,8 +193,46 @@ def _duration_is_plausible(
     if duration_seconds >= 30 and candidate_duration < 15:
         return False
     difference = abs(duration_seconds - float(candidate_duration))
-    max_allowed = max(45.0, 0.40 * duration_seconds)
+    max_allowed = max(30.0, min(90.0, 0.15 * duration_seconds))
     return difference <= max_allowed
+
+
+def _synced_span(synced_lyrics: str | None) -> tuple[float, float] | None:
+    if not synced_lyrics:
+        return None
+    lines = parse_synced_lyrics(synced_lyrics)
+    if not lines:
+        return None
+    return float(lines[0]["time"]), float(lines[-1]["time"])
+
+
+def _consensus_candidate_ids(candidates: list[dict]) -> set[int]:
+    """Identify synced candidates whose (first, last) lyric span matches the majority cluster."""
+    spans: list[tuple[int, float, float]] = []
+    for idx, cand in enumerate(candidates):
+        span = _synced_span(cand.get("syncedLyrics"))
+        if span is not None:
+            spans.append((idx, span[0], span[1]))
+
+    if len(spans) < 3:
+        return set()
+
+    clusters: list[set[int]] = []
+    for idx, first_t, last_t in spans:
+        members = {
+            j
+            for j, f2, l2 in spans
+            if abs(first_t - f2) <= 20.0 and abs(last_t - l2) <= 20.0
+        }
+        clusters.append(members)
+
+    best_cluster = max(clusters, key=len)
+    if len(best_cluster) < 2:
+        return set()
+    second_best = max((len(c) for c in clusters if not c.issubset(best_cluster)), default=0)
+    if len(best_cluster) > second_best:
+        return best_cluster
+    return set()
 
 
 def rank_candidate(
@@ -193,12 +240,23 @@ def rank_candidate(
     title: str,
     artists: list[str] | None,
     duration_seconds: float | None = None,
+    *,
+    album: str | None = None,
+    in_consensus: bool = False,
 ) -> float:
-    """Score a candidate in [0.0, 1.0] using title, artist, duration and sync quality."""
+    """Score a candidate in [0.0, 1.0] using title, artist, duration, album, and sync consensus."""
     candidate_title = candidate.get("trackName", "")
     candidate_artist = candidate.get("artistName", "")
+    candidate_album = candidate.get("albumName", "")
 
     title_score = similarity(title, candidate_title)
+    raw_q = unicodedata.normalize("NFKC", str(title or "")).casefold().strip()
+    raw_c = unicodedata.normalize("NFKC", str(candidate_title or "")).casefold().strip()
+    raw_title_fidelity = (
+        SequenceMatcher(None, raw_q, raw_c).ratio()
+        if raw_q and raw_c
+        else title_score
+    )
 
     artist_score = max(
         (similarity(artist, candidate_artist) for artist in (artists or [])),
@@ -211,19 +269,39 @@ def rank_candidate(
 
     if duration_seconds and candidate_duration:
         difference = abs(duration_seconds - float(candidate_duration))
-        duration_score = max(0.0, 1.0 - difference / 30.0)
+        duration_score = (
+            0.7 * max(0.0, 1.0 - difference / 15.0)
+            + 0.3 * max(0.0, 1.0 - difference / 90.0)
+        )
         if not _duration_is_plausible(duration_seconds, candidate_duration):
             duration_penalty = 0.55
 
-    # Prefer synchronized lyrics when candidates are otherwise similar.
-    synced_bonus = 0.10 if candidate.get("syncedLyrics") else 0.0
+    album_score = 0.0
+    if album and candidate_album:
+        sim_album = similarity(album, candidate_album)
+        if sim_album >= 0.55:
+            album_score = sim_album
+
+    synced = candidate.get("syncedLyrics")
+    synced_bonus = 0.05 if synced else 0.0
+    consensus_bonus = 0.05 if (synced and in_consensus) else 0.0
+
+    span_penalty = 0.0
+    if synced and candidate_duration:
+        span = _synced_span(synced)
+        if span and span[1] > float(candidate_duration) + 10.0:
+            span_penalty = 0.25
 
     raw = (
-        title_score * 0.45
-        + artist_score * 0.35
-        + duration_score * 0.20
+        title_score * 0.35
+        + raw_title_fidelity * 0.10
+        + artist_score * 0.25
+        + duration_score * 0.15
+        + album_score * 0.05
         + synced_bonus
+        + consensus_bonus
         - duration_penalty
+        - span_penalty
     )
     return max(0.0, min(1.0, raw))
 
@@ -271,6 +349,7 @@ def _build_result(
     score: float,
 ) -> dict:
     return {
+        "cacheVersion": CACHE_SCHEMA_VERSION,
         "track": candidate.get("trackName"),
         "artist": candidate.get("artistName"),
         "album": candidate.get("albumName"),
@@ -285,6 +364,8 @@ def _build_result(
 def _cached_entry_usable(cached: dict | None, duration_seconds: float | None) -> bool:
     if not cached:
         return False
+    if cached.get("cacheVersion") != CACHE_SCHEMA_VERSION:
+        return False
     if cached.get("notFound"):
         return True
     if not _duration_is_plausible(duration_seconds, cached.get("duration")):
@@ -297,6 +378,7 @@ def get_lyrics(
     artists: list[str] | None,
     duration_us: int | float | None = None,
     cancel_event: threading.Event | None = None,
+    album: str | None = None,
 ) -> dict | None:
     """Retrieve the best matching lyrics or instrumental status, using the local cache."""
     if not title:
@@ -306,13 +388,18 @@ def get_lyrics(
     duration_seconds = duration_us / 1_000_000 if duration_us else None
 
     parsed_title, parsed_artists = parse_track_metadata(title, artists)
-    primary_key = make_cache_key(parsed_title or title, parsed_artists or artists)
-    raw_key = make_cache_key(title, artists)
+    primary_key = make_cache_key(
+        parsed_title or title,
+        parsed_artists or artists,
+        duration_seconds=duration_seconds,
+    )
+    raw_key = make_cache_key(title, artists, duration_seconds=duration_seconds)
     search_pairs = build_search_candidates(title, artists)
 
     cache_keys: list[str] = []
     for key in [primary_key, raw_key] + [
-        make_cache_key(ct, ca) for ct, ca in search_pairs
+        make_cache_key(ct, ca, duration_seconds=duration_seconds)
+        for ct, ca in search_pairs
     ]:
         if key not in cache_keys:
             cache_keys.append(key)
@@ -326,6 +413,7 @@ def get_lyrics(
             return cached
         if (
             cached
+            and cached.get("cacheVersion") == CACHE_SCHEMA_VERSION
             and cached.get("plainLyrics")
             and _duration_is_plausible(duration_seconds, cached.get("duration"))
             and fallback_plain is None
@@ -375,20 +463,28 @@ def get_lyrics(
                 api_failed = True
                 break
 
-            for candidate in candidates:
-                if not is_candidate_acceptable(
-                    candidate,
+            acceptable = [
+                (idx, cand)
+                for idx, cand in enumerate(candidates)
+                if is_candidate_acceptable(
+                    cand,
                     cand_title,
                     cand_artists or parsed_artists,
                     duration_seconds,
-                ):
-                    continue
+                )
+            ]
+            consensus_indices = _consensus_candidate_ids(
+                [cand for _, cand in acceptable]
+            )
 
+            for pos_idx, (_, candidate) in enumerate(acceptable):
                 score = rank_candidate(
                     candidate,
                     cand_title,
                     cand_artists or parsed_artists,
                     duration_seconds,
+                    album=album,
+                    in_consensus=pos_idx in consensus_indices,
                 )
                 synced = candidate.get("syncedLyrics")
                 plain = candidate.get("plainLyrics")
@@ -405,14 +501,14 @@ def get_lyrics(
                     best_plain = _build_result(candidate, score)
 
             if (
-                (best_synced and best_synced_score >= 0.70)
-                or (best_instrumental and best_instrumental_score >= 0.70)
+                (best_synced and best_synced_score >= 0.85)
+                or (best_instrumental and best_instrumental_score >= 0.85)
             ):
                 break
 
         if (
-            (best_synced and best_synced_score >= 0.70)
-            or (best_instrumental and best_instrumental_score >= 0.70)
+            (best_synced and best_synced_score >= 0.85)
+            or (best_instrumental and best_instrumental_score >= 0.85)
         ):
             break
         if api_failed:
@@ -444,7 +540,7 @@ def get_lyrics(
     if not api_failed and not (cancel_event and cancel_event.is_set()):
         save_cached(
             primary_key,
-            {"notFound": True},
+            {"cacheVersion": CACHE_SCHEMA_VERSION, "notFound": True},
             ttl_seconds=NOT_FOUND_TTL_SECONDS,
         )
 

@@ -172,7 +172,7 @@ def compute_effective_position(extension_state: dict) -> float | None:
 def _prepare_romanization(lines: list[dict[str, object]]) -> tuple[str, list[str | None]]:
     combined = "\n".join(str(line.get("text") or "") for line in lines)
     script = detect_script(combined)
-    if script in ("malayalam", "hindi", "mixed"):
+    if script != "latin":
         romanized = [romanize_text(str(line.get("text") or "")) for line in lines]
         return script, romanized
     return script, [None] * len(lines)
@@ -240,6 +240,7 @@ async def main() -> None:
         raw_artists: list[str],
         duration_us: int | None,
         cancel_event: threading.Event,
+        album: str | None = None,
     ) -> dict | None:
         try:
             result = await asyncio.to_thread(
@@ -248,6 +249,7 @@ async def main() -> None:
                 raw_artists,
                 duration_us,
                 cancel_event,
+                album,
             )
             return result if generation == lookup_generation else None
         except asyncio.CancelledError:
@@ -283,7 +285,7 @@ async def main() -> None:
                     romanized_lines = []
                     romanized_plain = (
                         romanize_text(plain)
-                        if current_script in ("malayalam", "hindi", "mixed")
+                        if current_script != "latin"
                         else None
                     )
                 else:
@@ -376,6 +378,11 @@ async def main() -> None:
                     flush=True,
                 )
 
+                album = (
+                    extension_state.get("mediaAlbum")
+                    or (current_player or {}).get("album")
+                    or None
+                )
                 lookup_task = asyncio.create_task(
                     start_lookup(
                         lookup_generation,
@@ -383,6 +390,7 @@ async def main() -> None:
                         raw_artists or artists,
                         duration_us,
                         lookup_cancel_event,
+                        album,
                     )
                 )
                 last_output = None
