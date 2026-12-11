@@ -8,6 +8,14 @@ tags = ["bar", "panel", "service", "music", "lyrics"]
 icon = "music"
 description = "Synchronized lyrics powered by the Lyrica Python engine."
 
+# Plugin-level configuration (shared across service and widget).
+[[setting]]
+key = "backend_url"
+type = "string"
+label_key = "settings.backend_url.label"
+description_key = "settings.backend_url.description"
+default = "http://127.0.0.1:8765"
+
 # Background service: communicates with the Python backend.
 [[service]]
 id = "service"

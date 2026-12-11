@@ -61,25 +61,24 @@ Default port (`127.0.0.1:8765`) **[Needs live runtime verification in current se
 
 ### Running Alongside `mcp-zen` (Port Conflict Avoidance)
 
-`mcp-zen` binds WebSocket port `8765` and HTTP port `8791`, which collides with Lyrica's default `8765`. Override `LYRICA_PORT` in Fish when testing Python backend components alongside `mcp-zen`:
+`mcp-zen` binds WebSocket port `8765` and HTTP port `8791`, which collides with Lyrica's default `8765`. Configure all Lyrica components to use `18765` (while leaving `127.0.0.1:8765` as the default):
 
-```fish
-env LYRICA_HOST=127.0.0.1 LYRICA_PORT=18765 .venv/bin/python lyrica-extension/python/receiver.py
-```
+1. **Python receiver and engine** (in Fish):
+   ```fish
+   set -x LYRICA_PORT 18765
+   ```
+   Or per command:
+   ```fish
+   env LYRICA_PORT=18765 .venv/bin/python lyrica-extension/python/receiver.py
+   env LYRICA_PORT=18765 .venv/bin/python -m core.main
+   ```
+   (Alternatively, set `LYRICA_URL=http://127.0.0.1:18765` or store `{"backendUrl": "http://127.0.0.1:18765"}` in `$XDG_CONFIG_HOME/lyrica/config.json` / `~/.config/lyrica/config.json`.)
 
-```fish
-env LYRICA_HOST=127.0.0.1 LYRICA_PORT=18765 .venv/bin/python -m core.main
-```
+2. **Browser extension**:
+   Open `about:addons` → **Lyrica Playback Bridge** → **Preferences** (`options.html`), enter `http://127.0.0.1:18765`, and click **Save** (or **Test Connection** to verify `/health` reports `"service": "lyrica"` and `port: 18765`).
 
-Or export for the current Fish session:
-
-```fish
-set -x LYRICA_HOST 127.0.0.1
-set -x LYRICA_PORT 18765
-```
-
-> [!IMPORTANT]
-> As documented in [ARCHITECTURE.md](ARCHITECTURE.md#4-ports-environment-variables-and-dependencies), `lyrica-extension/extension/manifest.json`, `background.js`, `noctalia-plugin/service.luau`, and `noctalia-plugin/widget.luau` currently hardcode `127.0.0.1:8765`. Use `LYRICA_PORT=18765` for isolated backend/subprocess tests; live browser extension and Noctalia integration currently expect `8765`.
+3. **Noctalia plugin**:
+   Set **Backend URL** (`backend_url`) to `http://127.0.0.1:18765` in Noctalia's plugin settings UI, or start Noctalia with `LYRICA_PORT=18765` / `LYRICA_URL=http://127.0.0.1:18765`. Both `service.luau` and `widget.luau` synchronize via `lyrica_backend_url` state so `/lyrics-state` and `/control` always target the same endpoint.
 
 ---
 
@@ -115,12 +114,19 @@ From `README.md` and `noctalia-plugin/plugin.toml` **[Runtime-only / Needs verif
 .venv/bin/python -m unittest discover -s tests -v
 ```
 
-Currently executes 20 tests across:
+Currently executes 27 tests across:
+- `tests/test_config.py` (Python/receiver `resolve_backend_config` precedence, loopback validation, `/health` service/port, extension `config.js` + `background.js` storage/onChanged relay via Node, Noctalia `plugin.toml`/`service.luau`/`widget.luau` checks + `noctalia plugins lint`)
 - `tests/test_integration_pipeline.py` (receiver `/health`, `/playback`, `/state`, latency drift compensation, `/lyrics`, `/lyrics-state`, `match_player`)
 - `tests/test_lyrics_and_cache.py` (ranking bounds, duration plausibility, mocked LRCLIB instrumental caching + TTL, cancelable sleep)
 - `tests/test_metadata.py` (lyric video noise stripping, `- Topic` cleanup, `feat.` extraction, search candidate generation)
 - `tests/test_sync.py` (LRC timestamps, `[offset:]`, enhanced `<mm:ss.xx>` stripping, instrumental lines, Unicode normalization)
 - `tests/test_transliterate.py` (script detection, Malayalam → Manglish, Hindi → Hinglish)
+
+### Noctalia Plugin Lint **[Verified]**
+
+```fish
+noctalia plugins lint ./noctalia-plugin
+```
 
 ### Standalone Module CLIs
 
@@ -173,12 +179,16 @@ curl -s -X POST http://127.0.0.1:8765/control \
 
 ---
 
-## 9. Environment Variables
+## 9. Environment Variables & Configuration
 
-| Variable | Default | Used By | Purpose |
+| Variable / Setting | Default | Used By | Purpose |
 |---|---|---|---|
-| `LYRICA_HOST` | `127.0.0.1` | `receiver.py`, `core/main.py` | Bind/target host for local HTTP IPC |
-| `LYRICA_PORT` | `8765` | `receiver.py`, `core/main.py` | Bind/target port for local HTTP IPC |
+| `LYRICA_URL` | unset | `receiver.py`, `core/main.py`, Noctalia | Highest-precedence loopback HTTP URL (`http://127.0.0.1:<port>` or `http://localhost:<port>`) |
+| `LYRICA_HOST` | `127.0.0.1` | `receiver.py`, `core/main.py`, Noctalia | Bind/target loopback host |
+| `LYRICA_PORT` | `8765` | `receiver.py`, `core/main.py`, Noctalia | Bind/target loopback port (`1–65535`) |
+| `LYRICA_CONFIG_FILE` | `$XDG_CONFIG_HOME/lyrica/config.json` | `receiver.py`, `core/main.py` | Optional portable JSON config path (`{"backendUrl": "..."}`) |
+| Extension `backendUrl` | `http://127.0.0.1:8765` | `background.js`, `options.html` | Stored in `browser.storage.local`, falling back to bundled `config.json` |
+| Noctalia `backend_url` | `http://127.0.0.1:8765` | `service.luau`, `widget.luau` | Declared in `plugin.toml` `[[setting]]`, synced via `lyrica_backend_url` state |
 
 ---
 

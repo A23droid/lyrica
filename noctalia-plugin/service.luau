@@ -1,10 +1,126 @@
 --!nonstrict
--- Lyrica service with stale-state recovery and diagnostic reporting.
+-- Lyrica service with stale-state recovery, configurable backend URL, and diagnostic reporting.
 
-local ENDPOINT = "http://127.0.0.1:8765/lyrics-state"
+local DEFAULT_HOST = "127.0.0.1"
+local DEFAULT_PORT = 8765
+local DEFAULT_BASE_URL = "http://127.0.0.1:8765"
 local UPDATE_INTERVAL = 100
 local REQUEST_TIMEOUT_SEC = 3
 local MAX_FAILURES_BEFORE_CLEAR = 5
+
+local function trim(value)
+    if type(value) ~= "string" then
+        return ""
+    end
+    return string.match(value, "^%s*(.-)%s*$") or ""
+end
+
+local function parsePort(rawPort)
+    local text = trim(tostring(rawPort or ""))
+    if not string.match(text, "^%d+$") then
+        return nil
+    end
+    local port = tonumber(text)
+    if port == nil or port < 1 or port > 65535 then
+        return nil
+    end
+    return port
+end
+
+local function normalizeBackendUrl(rawUrl)
+    local trimmed = trim(rawUrl)
+    if trimmed == "" then
+        return nil
+    end
+    trimmed = string.gsub(trimmed, "/+$", "")
+
+    local host, portPart = string.match(trimmed, "^http://([^/:]+):(%d+)$")
+    if host == nil then
+        host = string.match(trimmed, "^http://([^/:]+)$")
+        if host == nil then
+            return nil
+        end
+    end
+
+    host = string.lower(host)
+    if host ~= "127.0.0.1" and host ~= "localhost" then
+        return nil
+    end
+
+    local port = DEFAULT_PORT
+    if portPart ~= nil then
+        port = parsePort(portPart)
+        if port == nil then
+            return nil
+        end
+    end
+
+    return "http://" .. host .. ":" .. tostring(port)
+end
+
+local function readEnv(name)
+    local ok, value = pcall(function()
+        if type(noctalia) == "table" and type(noctalia.getenv) == "function" then
+            return noctalia.getenv(name)
+        end
+        return nil
+    end)
+    if ok and type(value) == "string" then
+        return trim(value)
+    end
+    return ""
+end
+
+local function resolveEnvBaseUrl()
+    local envUrl = readEnv("LYRICA_URL")
+    if envUrl ~= "" then
+        local normalized = normalizeBackendUrl(envUrl)
+        if normalized ~= nil then
+            return normalized
+        end
+    end
+
+    local envHost = readEnv("LYRICA_HOST")
+    local envPort = readEnv("LYRICA_PORT")
+    if envHost ~= "" or envPort ~= "" then
+        local host = envHost ~= "" and string.lower(envHost) or DEFAULT_HOST
+        if host ~= "127.0.0.1" and host ~= "localhost" then
+            host = DEFAULT_HOST
+        end
+        local port = envPort ~= "" and parsePort(envPort) or DEFAULT_PORT
+        if port ~= nil then
+            return "http://" .. host .. ":" .. tostring(port)
+        end
+    end
+
+    return nil
+end
+
+local envBaseUrl = resolveEnvBaseUrl()
+
+local function resolveBaseUrl()
+    if envBaseUrl ~= nil then
+        return envBaseUrl
+    end
+
+    local ok, configured = pcall(function()
+        if type(noctalia) == "table" and type(noctalia.getConfig) == "function" then
+            return noctalia.getConfig("backend_url")
+        end
+        return nil
+    end)
+    if ok and type(configured) == "string" then
+        local normalized = normalizeBackendUrl(configured)
+        if normalized ~= nil then
+            return normalized
+        end
+    end
+
+    return DEFAULT_BASE_URL
+end
+
+local baseUrl = resolveBaseUrl()
+noctalia.state.set("lyrica_backend_url", baseUrl)
 
 local requestInFlight = false
 local requestStartedAt = 0
@@ -43,6 +159,13 @@ local function publishState(data)
 end
 
 function update()
+    local nextBaseUrl = resolveBaseUrl()
+    if nextBaseUrl ~= baseUrl then
+        baseUrl = nextBaseUrl
+        consecutiveFailures = 0
+        noctalia.state.set("lyrica_backend_url", baseUrl)
+    end
+
     local now = os.clock()
     if requestInFlight then
         if now - requestStartedAt < REQUEST_TIMEOUT_SEC then
@@ -53,9 +176,10 @@ function update()
 
     requestInFlight = true
     requestStartedAt = now
+    local activeBaseUrl = baseUrl
 
     noctalia.http({
-        url = ENDPOINT,
+        url = activeBaseUrl .. "/lyrics-state",
         method = "GET",
         headers = {
             "Accept: application/json",
@@ -66,17 +190,18 @@ function update()
 
         if response == nil then
             consecutiveFailures = consecutiveFailures + 1
+            local msg = "HTTP: no response (" .. activeBaseUrl .. ")"
             if consecutiveFailures >= MAX_FAILURES_BEFORE_CLEAR then
-                clearState("HTTP: no response")
+                clearState(msg)
             else
-                noctalia.state.set("lyrica_debug", "HTTP: no response")
+                noctalia.state.set("lyrica_debug", msg)
             end
             return
         end
 
         if not response.ok then
             consecutiveFailures = consecutiveFailures + 1
-            local msg = "HTTP error: " .. tostring(response.status)
+            local msg = "HTTP error: " .. tostring(response.status) .. " (" .. activeBaseUrl .. ")"
             if consecutiveFailures >= MAX_FAILURES_BEFORE_CLEAR then
                 clearState(msg)
             else

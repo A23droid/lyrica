@@ -4,13 +4,19 @@
   "version": "0.1.0",
   "description": "Streams YouTube and YouTube Music playback position to the local Lyrica backend.",
   "permissions": [
-    "http://127.0.0.1:8765/*",
+    "storage",
+    "http://127.0.0.1/*",
+    "http://localhost/*",
     "https://www.youtube.com/*",
     "https://music.youtube.com/*"
   ],
   "background": {
-    "scripts": ["background.js"],
+    "scripts": ["config.js", "background.js"],
     "persistent": true
+  },
+  "options_ui": {
+    "page": "options.html",
+    "browser_style": true
   },
   "content_scripts": [
     {

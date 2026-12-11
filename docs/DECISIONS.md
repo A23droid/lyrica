@@ -70,9 +70,9 @@ Only verified decisions backed by existing repository files and documented proje
 - **Context:** `mcp-zen` browser automation uses WebSocket port `8765` and HTTP port `8791`, colliding with Lyrica's default port `8765`.
 - **Alternatives considered:** Permanently changing Lyrica's default port or failing when `8765` is busy.
 - **Reason for selection:** Environment variable overrides keep default `8765` compatibility for existing extension/Noctalia configs while allowing isolated Python backend testing on `18765`.
-- **Consequences:** Currently only `receiver.py` and `core/main.py` read `LYRICA_HOST`/`LYRICA_PORT`; the browser extension and Noctalia plugin still hardcode `127.0.0.1:8765` until made configurable.
+- **Consequences:** Initially only `receiver.py` and `core/main.py` honored `LYRICA_HOST`/`LYRICA_PORT`; superseded and completed across all four runtime components in `ADR-008`.
 - **Date:** 2026-11-27 (`cb686ef`)
-- **Status:** Accepted (partial — Python backend only)
+- **Status:** Accepted (expanded in `ADR-008`)
 
 ---
 
@@ -84,4 +84,23 @@ Only verified decisions backed by existing repository files and documented proje
 - **Reason for selection:** Keeps installation tiny, avoids UI freezes during track skips or LRCLIB retries, and minimizes idle CPU/IPC churn.
 - **Consequences:** Custom pure-Python logic (e.g., `core/transliterate.py`, `receiver.py`) must be carefully unit-tested as features expand.
 - **Date:** 2026-11-27 (`cb686ef`)
+- **Status:** Accepted
+
+---
+
+## ADR-008: Portable Configurable Loopback Backend URL Across All Components
+
+- **Decision:** Standardize backend endpoint configuration across Python (`receiver.py`, `core/main.py`), the browser extension (`manifest.json`, `config.json`, `config.js`, `background.js`, `options.html`/`options.js`), and the Noctalia plugin (`plugin.toml`, `service.luau`, `widget.luau`) with `http://127.0.0.1:8765` as the default and strict loopback-only HTTP validation (`127.0.0.1`, `localhost`, and `::1` in Python).
+- **Context:** Hardcoded `127.0.0.1:8765` URLs in the extension and Noctalia plugin prevented running the full end-to-end pipeline on an alternate port (e.g., `18765` alongside `mcp-zen` on `8765`).
+- **Alternatives considered:**
+  - *Native messaging host manifest*: Rejected because Firefox native messaging manifests require machine-specific absolute paths in user directories.
+  - *Automatic port scanning / probing*: Rejected to avoid periodic polling overhead and accidental requests to unrelated local services (`mcp-zen` on `8765`).
+  - *Single repo-relative config file*: Rejected because WebExtensions cannot read arbitrary filesystem paths and Noctalia materializes plugins outside the source tree.
+- **Reason for selection:**
+  - Python uses `LYRICA_URL` > `LYRICA_HOST`/`LYRICA_PORT` > portable XDG JSON (`$XDG_CONFIG_HOME/lyrica/config.json`) > `127.0.0.1:8765`.
+  - The extension uses port-agnostic loopback permissions (`http://127.0.0.1/*`, `http://localhost/*`, `storage`) and loads `browser.storage.local` (editable via `options.html`) over bundled `config.json` once on startup with `browser.storage.onChanged` reactivity (zero polling).
+  - Noctalia reads `LYRICA_URL` / `LYRICA_HOST`+`LYRICA_PORT` (`noctalia.getenv`) > `plugin.toml` `[[setting]]` `backend_url` (`noctalia.getConfig`) > `http://127.0.0.1:8765`, and `service.luau` publishes `lyrica_backend_url` via `noctalia.state` so `widget.luau` always uses the identical endpoint.
+  - `GET /health` includes `"service": "lyrica"` and the bound `host`/`port` so clients can verify they are talking to Lyrica on demand.
+- **Consequences:** Changing from the default `8765` to `18765` requires configuring the backend (`LYRICA_PORT=18765`) and setting the same URL in the extension Preferences / Noctalia plugin setting (or `noctalia.getenv`). No machine-specific paths or polling loops are introduced.
+- **Date:** 2026-12-11 (`feat/permanent-installation`)
 - **Status:** Accepted

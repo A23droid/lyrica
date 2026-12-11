@@ -1,10 +1,56 @@
 /* Lyrica Playback Bridge background relay with multi-tab arbitration. */
 
-const ENDPOINT = "http://127.0.0.1:8765/playback";
 const STALE_TAB_MS = 10_000;
 
 const tabStates = new Map();
 let ownerTabId = null;
+
+let activeConfig = LyricaConfig.resolveBackendConfig();
+let bundledBackendUrl = null;
+
+async function readBundledBackendUrl() {
+  try {
+    const response = await fetch(browser.runtime.getURL("config.json"), {
+      cache: "no-store"
+    });
+    if (!response.ok) return null;
+    const data = await response.json();
+    return data && typeof data.backendUrl === "string" ? data.backendUrl : null;
+  } catch {
+    return null;
+  }
+}
+
+async function initConfig() {
+  let storageUrl = null;
+  const [bundled, stored] = await Promise.all([
+    readBundledBackendUrl(),
+    browser.storage.local.get("backendUrl").catch(() => ({}))
+  ]);
+  bundledBackendUrl = bundled;
+  if (stored && typeof stored.backendUrl === "string") {
+    storageUrl = stored.backendUrl;
+  }
+  activeConfig = LyricaConfig.resolveBackendConfig({
+    storageUrl,
+    bundledUrl: bundledBackendUrl
+  });
+  return activeConfig;
+}
+
+const configReady = initConfig();
+
+if (browser.storage && browser.storage.onChanged) {
+  browser.storage.onChanged.addListener((changes, areaName) => {
+    if (areaName !== "local" || !changes.backendUrl) {
+      return;
+    }
+    activeConfig = LyricaConfig.resolveBackendConfig({
+      storageUrl: changes.backendUrl.newValue,
+      bundledUrl: bundledBackendUrl
+    });
+  });
+}
 
 function isPlaying(state) {
   return Boolean(
@@ -72,24 +118,42 @@ function selectOwnerTab() {
   return ownerTabId;
 }
 
-function postPlayback(payload) {
-  return fetch(ENDPOINT, {
-    method: "POST",
-    headers: {
-      "Content-Type": "text/plain;charset=UTF-8"
-    },
-    body: JSON.stringify(payload),
-    cache: "no-store"
-  })
-    .then(() => ({ ok: true }))
-    .catch(error => ({
+async function postPlayback(payload) {
+  await configReady;
+  try {
+    const response = await fetch(activeConfig.playbackEndpoint, {
+      method: "POST",
+      headers: {
+        "Content-Type": "text/plain;charset=UTF-8"
+      },
+      body: JSON.stringify(payload),
+      cache: "no-store"
+    });
+    if (!response.ok) {
+      return {
+        ok: false,
+        status: response.status
+      };
+    }
+    return { ok: true };
+  } catch (error) {
+    return {
       ok: false,
       error: String(error)
-    }));
+    };
+  }
 }
 
 browser.runtime.onMessage.addListener((message, sender) => {
-  if (!message || message.type !== "LYRICA_PLAYBACK") {
+  if (!message) {
+    return undefined;
+  }
+
+  if (message.type === "LYRICA_GET_CONFIG" && !sender.tab) {
+    return configReady.then(() => ({ ok: true, ...activeConfig }));
+  }
+
+  if (message.type !== "LYRICA_PLAYBACK") {
     return undefined;
   }
 

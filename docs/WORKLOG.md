@@ -60,3 +60,24 @@
   - Investigate and fix `BUG-003` (High: Echoes lyrics not synchronized).
   - Complete permanent extension installation and community-plugin preparation on `feat/permanent-installation` when prioritized.
 - **Next recommended action:** Reproduce and diagnose `BUG-001` in live Firefox/Zen + receiver/engine runtime, keeping `fix/reliability-improvements` (`cb686ef`) isolated.
+
+---
+
+## 2026-12-11 — Configurable Loopback Backend URL Across All Components
+
+- **Branch:** `feat/permanent-installation` (commit `44fb84d` already included `AGENTS.md`, `docs/`, and `lyrica.db`; left untouched, `fix/reliability-improvements` left untouched)
+- **Objective:** Eliminate the `127.0.0.1:8765` hardcoding mismatch across the browser extension, Noctalia plugin, HTTP receiver, and Python engine while preserving `http://127.0.0.1:8765` as default, keeping config portable with zero machine-specific paths or polling overhead, and verifying the full pipeline on port `18765` alongside `mcp-zen`.
+- **Changes implemented:**
+  - Python backend (`core/config.py`, `core/main.py`, `lyrica-extension/python/receiver.py`): Unified loopback URL validation and precedence (`LYRICA_URL` > `LYRICA_HOST`/`LYRICA_PORT` > `$LYRICA_CONFIG_FILE` / `$XDG_CONFIG_HOME/lyrica/config.json` > `http://127.0.0.1:8765`); `GET /health` now returns `{"ok": true, "service": "lyrica", "host": ..., "port": ...}` using the bound socket address.
+  - Browser extension (`lyrica-extension/extension/manifest.json`, `config.json`, `config.js`, `background.js`, `options.html`, `options.js`): Replaced hardcoded `:8765` host permission with `"storage"`, `"http://127.0.0.1/*"`, and `"http://localhost/*"`; added shared `LyricaConfig` normalization, startup resolution (`browser.storage.local` > bundled `config.json` > default) awaited before `POST /playback`, `browser.storage.onChanged` live updates, and an `options.html` Preferences UI with on-demand `/health` connection testing.
+  - Noctalia plugin (`noctalia-plugin/plugin.toml`, `translations/en.json`, `service.luau`, `widget.luau`): Added plugin-level `[[setting]]` `backend_url` (default `"http://127.0.0.1:8765"`), env/config resolution (`noctalia.getenv` > `noctalia.getConfig("backend_url")` > default), and shared `lyrica_backend_url` state so `service.luau` (`/lyrics-state`) and `widget.luau` (`/control`) always target the same endpoint.
+  - Tests & docs: Added `tests/test_config.py`; updated `docs/ARCHITECTURE.md`, `docs/DEVELOPMENT.md`, `docs/DECISIONS.md` (`ADR-008`), and `docs/WORKLOG.md`.
+- **Commands executed & verification results:**
+  - `.venv/bin/python -m unittest discover -s tests -v` → `Ran 27 tests — OK` (includes Node VM verification of `config.js` and `background.js` plus `noctalia plugins lint`).
+  - `noctalia plugins lint ./noctalia-plugin` → `lyrica-dev/lyrica ok — 0 errors, 0 warnings`.
+  - Live port `18765` pipeline verification while `mcp-zen` listened on `127.0.0.1:8765` / `8791`:
+    - Started `LYRICA_PORT=18765` `receiver.py` and `core.main`.
+    - Installed `lyrica-extension/extension` (configured to `http://127.0.0.1:18765` in an isolated temp copy/profile) into headless Firefox via WebDriver BiDi and navigated to `https://www.youtube.com/watch?v=dQw4w9WgXcQ`.
+    - Verified `GET http://127.0.0.1:18765/state` received live extension `lyrica-webextension` snapshots (`videoId: "dQw4w9WgXcQ"`), `core.main` matched LRCLIB synced lyrics and published `status: "success"`, `lyric_status: "singing"` to `GET http://127.0.0.1:18765/lyrics-state`, `GET /health` returned `{"ok": true, "service": "lyrica", "host": "127.0.0.1", "port": 18765}`, and `POST /control` returned `200 {"ok": true, "error": null}` via D-Bus MPRIS.
+- **Remaining tasks:**
+  - Investigate and fix `BUG-001`, `BUG-002`, and `BUG-003` in priority order (`docs/KNOWN_ISSUES.md`).

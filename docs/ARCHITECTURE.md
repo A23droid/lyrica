@@ -41,7 +41,10 @@ flowchart LR
 
 ### 2.1 Browser Extension (`lyrica-extension/extension/`)
 
-- **Manifest (`manifest.json`)**: Firefox/Zen Manifest V2 (`gecko.id = "lyrica-playback-bridge@local"`, version `0.1.0`) with `"persistent": true` background script and permissions for `http://127.0.0.1:8765/*`, `https://www.youtube.com/*`, and `https://music.youtube.com/*`.
+- **Manifest (`manifest.json`)**: Firefox/Zen Manifest V2 (`gecko.id = "lyrica-playback-bridge@local"`, version `0.1.0`) with `"persistent": true` background scripts (`["config.js", "background.js"]`), `"options_ui"` (`options.html`), and permissions for `"storage"`, `http://127.0.0.1/*`, `http://localhost/*`, `https://www.youtube.com/*`, and `https://music.youtube.com/*`.
+- **Configuration (`config.json`, `config.js`, `options.html`, `options.js`)**:
+  - `config.js` (`LyricaConfig`) enforces loopback-only `http://127.0.0.1:<port>` / `http://localhost:<port>` validation (defaulting to `http://127.0.0.1:8765`) and derives `/playback` and `/health` URLs.
+  - `config.json` provides the portable packaged default (`{"backendUrl": "http://127.0.0.1:8765"}`), overridden by `browser.storage.local` (`backendUrl`) edited via `options.html` (`Test Connection` pings `/health` on demand; no background polling).
 - **Content script (`content.js`)**:
   - Injected at `document_idle` (`all_frames: false`) on YouTube and YouTube Music.
   - Locates `video.html5-main-video` (fallback `video`) and attaches passive listeners (`loadedmetadata`, `loadeddata`, `play`, `playing`, `pause`, `seeking`, `seeked`, `ratechange`, `durationchange`, `volumechange`, `ended`, `emptied`, and `timeupdate`).
@@ -62,20 +65,23 @@ flowchart LR
     - Active tab: `+100`
     - Ad playing penalty: `-4000`
     - Freshness tie-breaker: `0..10`
-  - Forwards only the selected owner tab's state to `http://127.0.0.1:8765/playback` using `Content-Type: text/plain;charset=UTF-8` and `cache: "no-store"`.
+  - Resolves its backend URL once at startup from `browser.storage.local` > bundled `config.json` > `http://127.0.0.1:8765`, updates reactively via `browser.storage.onChanged`, awaits `configReady` before sending, and forwards only the selected owner tab's state to `<backendUrl>/playback` using `Content-Type: text/plain;charset=UTF-8` and `cache: "no-store"`.
+  - Exposes read-only `LYRICA_GET_CONFIG` responses to extension-internal pages (`!sender.tab`).
   - Listens to `browser.tabs.onRemoved`; if the owner tab closes, immediately fails over to the next highest-scoring tab or posts `{ currentTime: 0, paused: true, ended: true, tabClosed: true, pageUrl: "" }`.
 
 ### 2.2 Local HTTP Receiver (`lyrica-extension/python/receiver.py`)
 
-- Runs `ThreadingHTTPServer` bound to `(HOST, PORT)` from `LYRICA_HOST` (default `127.0.0.1`) and `LYRICA_PORT` (default `8765`).
+- Runs `ThreadingHTTPServer` bound to `(HOST, PORT)` resolved via `resolve_backend_config()` (`LYRICA_URL` > `LYRICA_HOST`/`LYRICA_PORT` > `$LYRICA_CONFIG_FILE` or `$XDG_CONFIG_HOME/lyrica/config.json` > `127.0.0.1:8765`), restricted to loopback hosts (`127.0.0.1`, `localhost`, `::1`).
 - Stores `_latest_state` (playback) and `_latest_lyrics_state` (processed lyrics) in memory guarded by `_state_lock`, stamping `serverReceivedAt = time.time()` on `POST /playback` and `POST /lyrics`.
 - Validates `Content-Length` as a positive integer `<= 256_000` bytes and requires `dict` JSON bodies.
 - Restricts `Access-Control-Allow-Origin` to origins starting with `moz-extension://`.
+- Handles `GET /health` with `{"ok": true, "service": "lyrica", "host": ..., "port": ...}` (reporting the actual bound socket address).
 - Handles `POST /control` (`{"action": "play_pause", "video_id": ...}`) by invoking `asyncio.run(toggle_play_pause(video_id))`, which queries session D-Bus `org.mpris.MediaPlayer2.*` players, matches by `xesam:url` video ID (or falls back to the sole active player), and calls `PlayPause()`.
 
-### 2.3 Python Core Engine (`core/main.py`)
+### 2.3 Python Core Engine (`core/main.py` & `core/config.py`)
 
 - Launched via `python -m core.main`.
+- Resolves receiver base URL via `core.config.resolve_backend_config()` (`LYRICA_URL` > `LYRICA_HOST`/`LYRICA_PORT` > XDG `config.json` > `http://127.0.0.1:8765`).
 - Polls `GET /state` every `0.05 s` (`POLL_INTERVAL = 0.05`). Considers extension state stale/absent if missing, `tabClosed` is truthy, or `time.time() - serverReceivedAt > 8.0` (`EXTENSION_MAX_AGE`).
 - Refreshes MPRIS players via `core/player.py` every `1.0 s` (`METADATA_INTERVAL`) or immediately when `videoId` changes.
 - `match_player()` matches an MPRIS entry by `video_id`, or allows a single-player fallback only when both the extension state and sole MPRIS player lack a `video_id` (e.g., YouTube Music home mini-player).
@@ -142,9 +148,9 @@ flowchart LR
 
 ### 2.10 Noctalia Plugin (`noctalia-plugin/`)
 
-- **`plugin.toml`**: `id = "lyrica-dev/lyrica"`, `plugin_api = 14`, defines `service` (`service.luau`), `karaoke` panel (`panel.luau`, `520x420`, attached, `open_near_click = true`), and `widget` (`widget.luau`).
-- **`service.luau`**: Polls `http://127.0.0.1:8765/lyrics-state` every `100 ms` with in-flight guard (`REQUEST_TIMEOUT_SEC = 3`). Clears `lyrica_state` after `5` consecutive HTTP failures and writes diagnostic strings to `lyrica_debug`.
-- **`widget.luau`**: Watches `lyrica_state`. Displays `romanized_current_lyric` (default `"romanized"` mode when available), original `current_lyric`, or track title; handles `paused` (`⏸ `), `instrumental` (`♪ Instrumental · ...`), `before_first_lyric`, `ad_playing`, `loading_lyrics`, `plain_lyrics_only`, and `lyrics_not_found`. Left-click (`onClick`) cycles `romanized` → `original` → `title`. Right-click (`onRightClick`) sends `POST http://127.0.0.1:8765/control` with `{"action": "play_pause", "video_id": ...}`.
+- **`plugin.toml` & `translations/en.json`**: `id = "lyrica-dev/lyrica"`, `plugin_api = 14`, declares plugin-level `[[setting]]` `backend_url` (default `"http://127.0.0.1:8765"`), `service` (`service.luau`), `karaoke` panel (`panel.luau`, `520x420`, attached, `open_near_click = true`), and `widget` (`widget.luau`).
+- **`service.luau`**: Resolves the loopback `baseUrl` (`LYRICA_URL` / `LYRICA_HOST`+`LYRICA_PORT` via `noctalia.getenv` > `noctalia.getConfig("backend_url")` > `http://127.0.0.1:8765`), shares it via `noctalia.state.set("lyrica_backend_url", baseUrl)` so `widget.luau` always agrees on the same endpoint, and polls `<baseUrl>/lyrics-state` every `100 ms` with in-flight guard (`REQUEST_TIMEOUT_SEC = 3`). Clears `lyrica_state` after `5` consecutive HTTP failures and writes diagnostic strings (including `baseUrl`) to `lyrica_debug`.
+- **`widget.luau`**: Watches `lyrica_state` and `lyrica_backend_url` (initializing from shared state, env vars, or `noctalia.getConfig("backend_url")`). Displays `romanized_current_lyric` (default `"romanized"` mode when available), original `current_lyric`, or track title; handles `paused` (`⏸ `), `instrumental` (`♪ Instrumental · ...`), `before_first_lyric`, `ad_playing`, `loading_lyrics`, `plain_lyrics_only`, and `lyrics_not_found`. Left-click (`onClick`) cycles `romanized` → `original` → `title`. Right-click (`onRightClick`) sends `POST <baseUrl>/control` with `{"action": "play_pause", "video_id": ...}`.
 - **`panel.luau`**: Renders `LYRICA` header, track, artist, `previous_lyric`, `current_lyric`, `romanized_current_lyric` (when non-empty and distinct), `next_lyric`, and `Status: <status> [(paused)] [· <script>]`, plus up to 10 lines for `plain_lyrics_only` (preferring `romanized_lyrics`).
 
 ---
@@ -155,7 +161,7 @@ All endpoints are served by `lyrica-extension/python/receiver.py` on `http://<LY
 
 | Method | Path | Caller | Purpose |
 |---|---|---|---|
-| `GET` | `/health` | Diagnostics / scripts | Returns `{"ok": true, "port": <int>}` |
+| `GET` | `/health` | Diagnostics / options UI | Returns `{"ok": true, "service": "lyrica", "host": <str>, "port": <int>}` |
 | `POST` | `/playback` | `background.js` | Stores latest browser playback snapshot + `serverReceivedAt` |
 | `GET` | `/state` | `core/main.py`, `curl` | Returns `{"state": <playback_dict \| null>}` |
 | `POST` | `/lyrics` | `core/main.py` | Stores latest processed lyrics state + `serverReceivedAt` |
@@ -223,18 +229,20 @@ Other `status` values include `"waiting_for_extension"`, `"playback_ended"`, `"m
 
 ---
 
-## 4. Ports, Environment Variables, and Dependencies
+## 4. Ports, Configuration, and Dependencies
 
-| Variable / Port | Default / Value | Scope & Notes |
+| Variable / Setting | Default / Value | Scope & Notes |
 |---|---|---|
-| `LYRICA_HOST` | `127.0.0.1` | Read by `receiver.py` and `core/main.py` |
-| `LYRICA_PORT` | `8765` | Read by `receiver.py` and `core/main.py` |
-| `mcp-zen` WebSocket | `8765` | External browser-automation MCP server |
-| `mcp-zen` HTTP | `8791` | External browser-automation MCP server |
-| Alternate Lyrica port | `18765` | Use `LYRICA_PORT=18765` when running Lyrica alongside `mcp-zen` |
+| `LYRICA_URL` | unset | Highest-precedence loopback HTTP URL override (`receiver.py`, `core/main.py`, Noctalia `noctalia.getenv`) |
+| `LYRICA_HOST` | `127.0.0.1` | Loopback host override (`127.0.0.1`, `localhost`, `::1`) |
+| `LYRICA_PORT` | `8765` | Loopback port override (`1–65535`; use `18765` alongside `mcp-zen`) |
+| `LYRICA_CONFIG_FILE` | `$XDG_CONFIG_HOME/lyrica/config.json` | Optional portable JSON config (`{"backendUrl": "..."}` or `{"host", "port"}`) for Python backend |
+| Extension `backendUrl` | `http://127.0.0.1:8765` | `browser.storage.local` (via `options.html`) > bundled `config.json` > default |
+| Noctalia `backend_url` | `http://127.0.0.1:8765` | `plugin.toml` `[[setting]]` (overridden by `LYRICA_*` env vars if set); shared via `lyrica_backend_url` state |
+| `mcp-zen` WebSocket / HTTP | `8765` / `8791` | External browser-automation MCP server |
 
-> [!WARNING]
-> **Hardcoded `8765` in Extension and Noctalia Clients:** While `receiver.py` and `core/main.py` honor `LYRICA_HOST` and `LYRICA_PORT`, the browser extension (`lyrica-extension/extension/manifest.json`, `background.js`) and Noctalia plugin (`noctalia-plugin/service.luau`, `widget.luau`) currently hardcode `http://127.0.0.1:8765`. Overriding `LYRICA_PORT=18765` isolates the Python receiver + engine from `mcp-zen`, but the extension and Noctalia plugin will not reach port `18765` unless updated or proxied.
+> [!NOTE]
+> All four runtime stages default to `http://127.0.0.1:8765` and validate loopback-only HTTP URLs consistently. To run the complete pipeline on port `18765` alongside `mcp-zen`, configure `LYRICA_PORT=18765` (or `LYRICA_URL=http://127.0.0.1:18765`) for the backend/Noctalia and set `http://127.0.0.1:18765` in the extension's Preferences (`options.html`) or Noctalia's `backend_url` plugin setting.
 
 ### Dependencies
 - **Python packages (`requirements.txt`)**: `dbus-next>=0.2.3` (runtime Python environment verified with Python `3.14.7`; `README.md` specifies Python 3.11+).

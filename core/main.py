@@ -8,6 +8,7 @@ import time
 import urllib.error
 import urllib.request
 
+from .config import resolve_backend_config
 from .lyrics import get_lyrics
 from .metadata import clean_artist_list, clean_track_title, parse_track_metadata
 from .player import get_players
@@ -22,9 +23,8 @@ MAX_EXTRAPOLATION_SECONDS = 1.5
 
 
 def get_receiver_base_url() -> str:
-    host = os.environ.get("LYRICA_HOST", "127.0.0.1").strip() or "127.0.0.1"
-    port = int(os.environ.get("LYRICA_PORT", "8765"))
-    return f"http://{host}:{port}"
+    _, _, base_url = resolve_backend_config()
+    return base_url
 
 
 def publish_lyrics(data: dict, base_url: str | None = None) -> bool:
@@ -198,6 +198,7 @@ def _summary_key(output: dict) -> str:
 
 async def main() -> None:
     base_url = get_receiver_base_url()
+    print(f"[Lyrica] Backend URL: {base_url}", flush=True)
 
     current_track_key = None
     current_lyrics = None
